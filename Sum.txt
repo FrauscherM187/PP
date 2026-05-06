@@ -1,0 +1,172 @@
+# Edge-Datacenter Backend — Project Summary
+
+This document describes the backend for an Edge-Datacenter / Hosting project with a monitoring web portal. It is intended as a knowledge file for a Claude project so Claude has full context when answering questions about this codebase.
+
+---
+
+## Project Context
+
+A mini-datacenter running on a single powerful host machine, extended with USB hardware modules and a custom HTML/JS monitoring dashboard.
+
+**The system does:**
+- Runs 3–5 virtual servers on one host (Proxmox / Hyper-V / VMware / VirtualBox)
+- Monitors USB sensors directly attached to the host (temperature, power consumption)
+- Streams a USB webcam for visual monitoring
+- Performs network monitoring (ping, port checks, service health)
+- Provides a custom HTML dashboard with live charts
+- Sends automatic email alerts on threshold breaches
+- Integrates with CheckMK for professional monitoring
+
+**Team roles:**
+- Flo — Virtualization & Server (Proxmox, VMs, services)
+- Simon — Network & Security (VLANs, firewall, port monitoring)
+- Leon — Hardware Integration (USB sensors, wiring)
+- **Michael — Backend Development + CheckMK + Monitoring**  ← *this document's owner*
+- Mate — Frontend Development (HTML dashboard, live charts)
+
+---
+
+## Tech Stack
+
+| Layer | Choice | Reason |
+|---|---|---|
+| Language / Framework | Python 3.11 + FastAPI | Easy USB access (pyserial/pyusb), async, auto Swagger docs |
+| Time-series DB | InfluxDB 2 | Built for sensor metrics, retention policies |
+| Config / Alarm DB | SQLite (or PostgreSQL) | Stores users, alert rules, alert history |
+| Live push | WebSockets (FastAPI built-in) | Real-time updates to frontend |
+| Task runner | APScheduler | Periodic polling of sensors and VMs |
+| Email | smtplib + Gmail App Password (or SMTP2GO) | Simple, no extra infra |
+| Pro Monitoring | CheckMK Raw Edition (in a VM) | Reads custom data via HTTP Special Agent |
+
+---
+
+## Backend Directory Structure with Purposes
+
+```
+backend/
+├── app/
+│   ├── main.py              → FastAPI entry point; sets up CORS, mounts routers, starts scheduler on boot
+│   ├── config.py            → loads .env, exposes settings (DB URLs, SMTP creds, thresholds) as one importable object
+│   ├── scheduler.py         → APScheduler setup; defines WHEN each collector runs (temp every 5s, VMs every 30s, etc.)
+│   │
+│   ├── db/
+│   │   ├── influx.py        → InfluxDB client + write_point() helper for time-series sensor data
+│   │   └── sqlite.py        → SQLAlchemy models + session for alerts, alert rules, users
+│   │
+│   ├── collectors/          → modules that PULL data from hardware/VMs/network
+│   │   ├── usb_temp.py      → reads USB temperature sensor (e.g. /dev/ttyUSB0), writes to Influx
+│   │   ├── usb_power.py     → reads USB energy meter, writes watt/kWh to Influx
+│   │   ├── camera.py        → grabs webcam frames (OpenCV), saves snapshots, exposes MJPEG stream
+│   │   ├── vm_monitor.py    → talks to Proxmox/libvirt API, records CPU, RAM, up/down for each VM
+│   │   └── net_monitor.py   → ping hosts, check open ports, verify services (HTTP/DNS/SSH)
+│   │
+│   ├── api/                 → HTTP endpoints the frontend (and CheckMK) call
+│   │   ├── sensors.py       → GET /api/sensors/... → current + historical sensor values
+│   │   ├── vms.py           → GET /api/vms → list of VMs with live status
+│   │   ├── alerts.py        → CRUD on alerts and alert rules (threshold, email recipient)
+│   │   ├── checkmk.py       → single JSON endpoint for CheckMK Special Agent to scrape
+│   │   └── ws.py            → WebSocket /ws/live; pushes new sensor values + alerts in real time
+│   │
+│   └── services/            → business logic that runs on top of collectors + DB
+│       ├── alert_engine.py  → compares incoming values to rules, creates alert records, triggers mailer
+│       └── mailer.py        → SMTP sender with HTML templates for alert/recovery emails
+│
+├── tests/                   → pytest unit tests for collectors, alert logic, and API routes
+├── requirements.txt         → Python dependencies (fastapi, uvicorn, influxdb-client, pyserial, …)
+├── docker-compose.yml       → spins up backend + InfluxDB (and optionally CheckMK) with one command
+├── Dockerfile               → builds the backend image (python:3.11-slim + your code)
+├── .env                     → secrets and config (SMTP password, Influx token, Proxmox creds) — gitignored
+└── README.md                → setup steps, how to run, API overview, troubleshooting
+```
+
+---
+
+## REST API Surface (what the frontend calls)
+
+```
+GET  /api/sensors/temperature?from=-1h     → [{ts, value}, ...]
+GET  /api/sensors/power/current            → {value: 412.3, unit: "W"}
+GET  /api/vms                              → [{name, status, cpu%, ram%}]
+GET  /api/network/services                 → [{name, host, port, ok}]
+GET  /api/camera/snapshot                  → JPEG
+GET  /api/alerts?active=true               → [{id, metric, value, ts}]
+POST /api/alerts/rules                     → create new alert rule
+WS   /ws/live                              → push all live values
+GET  /api/checkmk                          → JSON for CheckMK Special Agent
+```
+
+---
+
+## Database Design
+
+**InfluxDB** (bucket `metrics`):
+- Measurement `temperature` → tag `sensor`, field `value`
+- Measurement `power`       → tag `device`, fields `watt`, `kwh`
+- Measurement `vm`          → tag `name`, fields `cpu`, `ram`, `up`
+
+**SQLite** (`alerts.db`):
+```sql
+CREATE TABLE alert_rules(
+  id INTEGER PRIMARY KEY, metric TEXT, op TEXT, threshold REAL, email TEXT
+);
+CREATE TABLE alerts(
+  id INTEGER PRIMARY KEY, rule_id INTEGER, value REAL, ts DATETIME, resolved BOOL
+);
+```
+
+---
+
+## Architectural Conventions
+
+- **Separation of concerns** — `collectors/` only fetch data, `services/` apply logic, `api/` only exposes data. No business logic in route handlers.
+- **All collectors are async** and registered in `scheduler.py`. To add a new sensor, write a collector module and register it there.
+- **All config via `.env`** — never hardcode hosts, tokens, or thresholds.
+- **Influx for metrics, SQLite for state** — never store time-series in SQLite.
+- **Frontend talks only to `/api/*` and `/ws/live`** — no direct DB access from the frontend.
+- **CheckMK is a second-tier consumer** — it scrapes `/api/checkmk` so it doesn't need its own collectors.
+
+---
+
+## Frontend Structure (for cross-reference)
+
+```
+frontend/
+├── index.html, vms.html, alerts.html, camera.html  → static pages, one per view
+├── assets/
+│   ├── css/style.css, dashboard.css
+│   ├── js/
+│   │   ├── api.js          → fetch wrapper for /api/*
+│   │   ├── socket.js       → WebSocket client for /ws/live
+│   │   ├── charts.js       → Chart.js graphs
+│   │   ├── vms.js, alerts.js, camera.js
+│   └── vendor/             → chart.umd.js, d3.min.js (offline-capable)
+├── components/             → reusable HTML snippets (status-card, vm-row, alert-toast)
+├── nginx.conf              → serves static files and proxies /api + /ws to backend
+└── Dockerfile              → nginx:alpine
+```
+
+`nginx` proxies `/api/` and `/ws/` to the FastAPI container — eliminates CORS issues entirely.
+
+---
+
+## How the Pieces Fit Together (data flow)
+
+```
+USB sensors / VMs / Network
+            │
+            ▼
+   collectors/  (async, scheduled)
+            │
+            ▼
+   db/influx.py   ←  raw time-series
+            │
+            ▼
+   services/alert_engine.py  → checks thresholds
+            │                  │
+            ▼                  ▼
+   db/sqlite.py        services/mailer.py
+   (alert records)     (SMTP send)
+            │
+            ▼
+   api/* + ws.py     →  Frontend  +  CheckMK
+```
